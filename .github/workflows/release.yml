@@ -1,9 +1,11 @@
 name: Release
 
+# One release per app. Tag format: <app>-vYEAR.MONTH.RELEASE, where <app> is a
+# folder in apps/ (e.g. rtm-v2026.12.0 builds apps/rtm/config.json).
 on:
   push:
     tags:
-      - "v*"
+      - "*-v*"
 
 permissions:
   contents: write
@@ -15,18 +17,31 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Full history and tags, to find the previous release of this app
+          fetch-depth: 0
 
-      - name: Get version from tag
-        id: version
+      - name: Parse tag
+        id: tag
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          tag="$GITHUB_REF_NAME"
+          app="${tag%%-v*}"
+          version="${tag#*-v}"
           # Calendar version YEAR.MONTH.RELEASE (as mise does): RELEASE counts releases
           # within the month from 0. No leading zeros, so it stays valid semver for Tauri
           if ! [[ "$version" =~ ^[0-9]{4}\.[1-9][0-9]?\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Tag must be vYEAR.MONTH.RELEASE without leading zeros (e.g. v2026.10.0), got: $GITHUB_REF_NAME" >&2
+            echo "Tag must be <app>-vYEAR.MONTH.RELEASE without leading zeros (e.g. rtm-v2026.10.0), got: $tag" >&2
             exit 1
           fi
+          config="apps/$app/config.json"
+          if [ ! -f "$config" ]; then
+            echo "No config for app '$app' (expected $config)" >&2
+            exit 1
+          fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "config=$config" >> "$GITHUB_OUTPUT"
+          echo "name=$(jq -r .name "$config")" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -41,11 +56,12 @@ jobs:
       - name: Install Pake CLI
         run: npm install -g "pake-cli@$(cat pake-version.txt)"
 
-      # App options are in RTM.json; only per-build options go here
+      # App options are in apps/<app>/config.json; only per-build options go here.
+      # Run from the repo root, so inject paths in configs are relative to it.
       - name: Build app
         run: |
-          pake --config RTM.json \
-            --app-version "${{ steps.version.outputs.version }}" \
+          pake --config "${{ steps.tag.outputs.config }}" \
+            --app-version "${{ steps.tag.outputs.version }}" \
             --targets apple
 
       - name: Rename DMG
@@ -56,12 +72,14 @@ jobs:
             echo "No DMG found" >&2
             exit 1
           fi
-          dest="$(jq -r .name RTM.json)_${{ steps.version.outputs.version }}_aarch64.dmg"
+          dest="${{ steps.tag.outputs.name }}_${{ steps.tag.outputs.version }}_aarch64.dmg"
           mv "$src" "$dest"
           echo "path=$dest" >> "$GITHUB_OUTPUT"
 
       - name: Write release notes
         id: notes
+        env:
+          CONFIG: ${{ steps.tag.outputs.config }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
           {
@@ -71,8 +89,10 @@ jobs:
             echo "|---|---|"
             echo "| Build time | $(date -u '+%Y-%m-%d %H:%M UTC') |"
             echo "| Pake | V$(cat pake-version.txt) |"
-            echo "| Dark Reader | V$(grep -o 'darkreader@[0-9.]*' inject/dark.js | cut -d@ -f2) |"
-            echo "| Config | [RTM.json](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/RTM.json) |"
+            if jq -e '(.inject // []) | index("./inject/dark.js")' "$CONFIG" > /dev/null; then
+              echo "| Dark Reader | V$(grep -o 'darkreader@[0-9.]*' inject/dark.js | cut -d@ -f2) |"
+            fi
+            echo "| Config | [$CONFIG](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/$CONFIG) |"
             echo "| Commit | ${GITHUB_SHA::7} |"
             echo "| Rust | $(rustc --version | cut -d' ' -f2) |"
             echo "| Node.js | $(node --version) |"
@@ -80,9 +100,21 @@ jobs:
           } > "$notes"
           echo "path=$notes" >> "$GITHUB_OUTPUT"
 
+      # Generated notes start at the previous tag of the same app, so they do not
+      # list changes from other apps. With no previous tag, GitHub picks one.
       - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ steps.dmg.outputs.path }}
-          body_path: ${{ steps.notes.outputs.path }}
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ steps.tag.outputs.app }}
+        run: |
+          prev=$(git tag --list "${APP}-v*" --sort=-version:refname \
+            | awk -v cur="$GITHUB_REF_NAME" 'found { print; exit } $0 == cur { found = 1 }')
+          args=()
+          if [ -n "$prev" ]; then
+            args+=(--notes-start-tag "$prev")
+          fi
+          gh release create "$GITHUB_REF_NAME" "${{ steps.dmg.outputs.path }}" \
+            --title "${{ steps.tag.outputs.name }} ${{ steps.tag.outputs.version }}" \
+            --notes-file "${{ steps.notes.outputs.path }}" \
+            --generate-notes \
+            "${args[@]}"
