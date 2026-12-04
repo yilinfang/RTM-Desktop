@@ -1,0 +1,41 @@
+name: Rebuild all apps
+
+# Pushes the next tag of each app in apps/ (<app>-vYEAR.MONTH.RELEASE) on the
+# selected commit. Each tag push starts release.yml for that app.
+# Tags pushed with the default GITHUB_TOKEN do not start workflows, so this
+# needs RELEASE_TOKEN: a fine-grained token with "Contents: write" on this repo.
+on:
+  workflow_dispatch:
+
+jobs:
+  tag:
+    name: Push next tag of each app
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "Secret RELEASE_TOKEN is not set" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # All tags, to calculate the next version of each app
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: Push tags
+        run: |
+          month=$(date -u '+%Y.%-m')
+          for app in $(find apps -mindepth 2 -maxdepth 2 -name config.json | cut -d/ -f2 | sort); do
+            last=$(git tag --list "${app}-v${month}.*" | sed 's/.*\.//' | sort -n | tail -n 1)
+            tag="${app}-v${month}.$(( ${last:--1} + 1 ))"
+            echo "$tag"
+            git tag "$tag"
+            # One tag per push: GitHub starts no workflows for a push of more than 3 tags
+            git push origin "$tag"
+          done
